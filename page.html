@@ -155,7 +155,7 @@ function render(d){
 
   let n = "";
   if (d.problem) n += '<div class="notice bad">' + esc(d.problem) + '</div>';
-  else if (d.paused > 0) n += '<div class="notice">Ubisoft is busy; checking again in ' + d.paused + 's.</div>';
+  else if (d.paused > 0) n += '<div class="notice">Problem: ' + esc(d.busy_reason || "Ubisoft did not answer") + '. Checking again in ' + d.paused + 's.</div>';
   else if (d.age !== null && d.age > 60) n += '<div class="notice">The last answer from Ubisoft was ' + fmt(d.age) + ' ago.</div>';
   if (d.has_ticket && !d.auto_renew && d.ticket_minutes >= 150)
     n += '<div class="notice">This ticket is ' + d.ticket_minutes + ' minutes old and may run out soon (they last about 3 hours). Paste a fresh one.</div>';
