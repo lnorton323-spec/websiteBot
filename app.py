@@ -120,26 +120,37 @@ class RenewProblem(Exception):
 
 
 def renew(remember, app_id):
-    """UNTESTED remember-me renewal (same method as the Discord bot). Returns (ticket, new
-    remember ticket). A 403 web page from Ubisoft's filter means: stop for good."""
-    headers = {"Authorization": "rm_v1 t=" + remember, "Ubi-AppId": app_id,
-               "Ubi-RequestedPlatformType": "uplay", "Ubi-LocaleCode": "en-US",
-               "User-Agent": "Mozilla/5.0", "Content-Type": "application/json"}
-    try:
-        r = requests.post(sp.SESSIONS_URL, json={"rememberMe": True}, headers=headers, timeout=20)
-    except requests.RequestException:
-        raise RenewProblem("Could not reach Ubisoft to renew the ticket.")
-    if r.status_code == 403 and "json" not in r.headers.get("Content-Type", "").lower():
-        raise RenewProblem("Ubisoft's filter blocked the renewal. Automatic renewal is off.", True)
-    if r.status_code != 200:
-        raise RenewProblem("Ubisoft refused the renewal (HTTP " + str(r.status_code) + ").")
-    try:
-        data = r.json()
-    except ValueError:
-        raise RenewProblem("Ubisoft's renewal answer could not be read.")
-    if not isinstance(data, dict) or not data.get("ticket"):
-        raise RenewProblem("Ubisoft's renewal answer had no ticket.")
-    return "Ubi_v1 t=" + str(data["ticket"]), str(data.get("rememberMeTicket") or remember)
+    """UNTESTED remember-me renewal. The docs say a rememberMeTicket is used "the same way you
+    would a normal ticket exchange", so the first try is "Ubi_v1 t=<remember>"; only if Ubisoft
+    answers 401 is "rm_v1 t=" tried, once. Both refused = the ticket is dead: renewal stops until
+    you give a new one (blocked=True). A 403 web page from Ubisoft's filter also stops it for
+    good. Returns (ticket, new remember ticket)."""
+    last = 0
+    for scheme in ("Ubi_v1 t=", "rm_v1 t="):
+        headers = {"Authorization": scheme + remember, "Ubi-AppId": app_id,
+                   "Ubi-RequestedPlatformType": "uplay", "Ubi-LocaleCode": "en-US",
+                   "User-Agent": "Mozilla/5.0", "Content-Type": "application/json"}
+        try:
+            r = requests.post(sp.SESSIONS_URL, json={"rememberMe": True}, headers=headers, timeout=20)
+        except requests.RequestException:
+            raise RenewProblem("Could not reach Ubisoft to renew the ticket.")
+        if r.status_code == 403 and "json" not in r.headers.get("Content-Type", "").lower():
+            raise RenewProblem("Ubisoft's filter blocked the renewal. Automatic renewal is off.", True)
+        last = r.status_code
+        if r.status_code == 401:
+            continue
+        if r.status_code != 200:
+            raise RenewProblem("Ubisoft refused the renewal (HTTP " + str(r.status_code) + ").")
+        try:
+            data = r.json()
+        except ValueError:
+            raise RenewProblem("Ubisoft's renewal answer could not be read.")
+        if not isinstance(data, dict) or not data.get("ticket"):
+            raise RenewProblem("Ubisoft's renewal answer had no ticket.")
+        return "Ubi_v1 t=" + str(data["ticket"]), str(data.get("rememberMeTicket") or remember)
+    raise RenewProblem("Ubisoft rejected the remember-me ticket in both formats (HTTP " + str(last)
+                       + "). It is probably expired or already replaced, so renewal is off until "
+                       "you give it a new one.", True)
 
 
 # ---------- the shared state ----------
@@ -159,6 +170,7 @@ class State:
         self.last_poll = 0.0
         self.last_ok = 0.0
         self.fail_streak = 0
+        self.busy_reason = ""
         self.load()
 
     def load(self):
@@ -212,6 +224,59 @@ S = State()
 
 
 # ---------- asking Ubisoft (a background thread; only while a page is open) ----------
+class Busy(Exception):
+    """Ubisoft did not give a usable answer. .reason says why, in plain words."""
+
+    def __init__(self, reason, wait=None):
+        super().__init__(reason)
+        self.reason, self.wait = reason, wait
+
+
+class Blocked(Exception):
+    pass
+
+
+def ubi_query(ids, auth, sid, aid):
+    """The presence request (same route and query as the Discord bot), but it reports WHY it
+    failed instead of just "busy". Returns the parsed JSON reply."""
+    headers = {"Authorization": auth, "Ubi-SessionId": sid, "Ubi-AppId": aid,
+               "Ubi-RequestedPlatformType": "uplay", "Ubi-LocaleCode": "en-US",
+               "User-Agent": "Mozilla/5.0", "Content-Type": "application/json"}
+    extra = os.environ.get("UBI_PLATFORM_APP_ID", "").strip()
+    if extra:
+        headers["x-platform-appid"] = extra
+    body = {"query": sp.GUESSED_QUERY, "operationName": "GetUserProfilesWithOnlyCurrentGames",
+            "variables": {"userIds": ids}}
+    try:
+        r = requests.post(sp.URL, json=body, headers={k: v for k, v in headers.items() if v},
+                          timeout=20)
+    except requests.exceptions.Timeout:
+        raise Busy("Ubisoft took too long to answer (timeout)")
+    except requests.RequestException as e:
+        raise Busy("could not connect to Ubisoft (" + type(e).__name__ + ")")
+    kind = str(r.headers.get("Content-Type", "unknown")).split(";")[0][:40]
+    print(stamp() + "  Ubisoft answered HTTP " + str(r.status_code) + " (" + kind + ").")
+    if r.status_code in (401, 403):
+        if "json" not in kind.lower():
+            raise Blocked("Ubisoft's filter answered HTTP " + str(r.status_code) + " with a web page, "
+                          "not data. Trying again will not help; paste a fresh ticket.")
+        raise sp.AuthError()
+    if r.status_code == 429:
+        try:
+            wait = int(r.headers.get("Retry-After", ""))
+        except ValueError:
+            wait = None
+        raise Busy("Ubisoft is limiting requests (HTTP 429)", wait)
+    if r.status_code >= 500:
+        raise Busy("Ubisoft had an error (HTTP " + str(r.status_code) + ")")
+    if r.status_code not in (200, 400):
+        raise Busy("Ubisoft answered an unexpected HTTP " + str(r.status_code) + sp.reply_hint(r))
+    try:
+        return r.json()
+    except ValueError:
+        raise Busy("Ubisoft's answer (HTTP " + str(r.status_code) + ", " + kind + ") was not data")
+
+
 def poll_once():
     with S.lock:
         ids = [p["pid"] for p in S.players]
@@ -220,7 +285,7 @@ def poll_once():
     auth, sid, aid = ticket, str(info.get("sid") or ""), str(info.get("aid") or "")
     users = []
     for i in range(0, len(ids), BATCH):
-        payload = sp.fetch_query(ids[i:i + BATCH], auth, sid, aid, sp.GUESSED_QUERY)
+        payload = ubi_query(ids[i:i + BATCH], auth, sid, aid)
         error = sp.graphql_error(payload)
         if error:
             raise RuntimeError("Ubisoft said: " + error)
@@ -237,7 +302,7 @@ def poll_once():
                 S.status[pid] = {"text": text, "since": t, "checked": t}
             else:
                 old["checked"] = t
-        S.last_ok, S.fail_streak = t, 0
+        S.last_ok, S.fail_streak, S.busy_reason = t, 0, ""
 
 
 def poll_loop():
@@ -264,15 +329,16 @@ def poll_loop():
                     if not S.try_renew():
                         S.problem = ("Ubisoft refused the ticket (401/403). It has probably "
                                      "expired: paste a fresh one below.")
-            except sp.RetryLater as e:
+            except Busy as e:
                 with S.lock:
                     S.fail_streak += 1
                     wait = e.wait or min(300, 15 * 2 ** min(S.fail_streak, 5))
                     S.pause_until = now() + wait
-                print(stamp() + "  Ubisoft is busy; pausing " + str(int(wait)) + "s.")
-            except SystemExit as e:               # sp.fetch_query stops on the bot filter
+                    S.busy_reason = e.reason
+                print(stamp() + "  Not usable: " + e.reason + ". Pausing " + str(int(wait)) + "s.")
+            except Blocked as e:
                 with S.lock:
-                    S.problem = str(e) or "Ubisoft's filter blocked the request. Paste a fresh ticket."
+                    S.problem = str(e)
                 print(stamp() + "  " + S.problem)
             except Exception as e:
                 with S.lock:
@@ -389,7 +455,7 @@ def api_status():
             has_ticket=bool(S.ticket), ticket_minutes=int((now() - S.ticket_since) / 60),
             auto_renew=S.can_renew(), poll=POLL_SECONDS,
             age=int(now() - S.last_ok) if S.last_ok else None,
-            paused=int(max(0, S.pause_until - now())))
+            paused=int(max(0, S.pause_until - now())), busy_reason=S.busy_reason)
 
 
 @app.route("/api/add", methods=["POST"])
