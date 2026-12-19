@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Queue Watcher</title>
+<style>
+:root{color-scheme:dark;--bg:#0b0b0e;--card:#17151a;--line:#2c2429;--text:#f3ecec;--soft:#b9a9ac;
+--blue:#3b82f6;--green:#2ecc71;--red:#e5484d;--amber:#f5b301;--violet:#a98bff;--grey:#7d6f72}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:16px/1.4 system-ui,-apple-system,Segoe UI,sans-serif}
+main{max-width:980px;margin:0 auto;padding:16px}
+header{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+h1{font-size:20px;margin:0}
+a{color:var(--soft)}
+button,input,select{font:inherit;color:inherit;background:#1f1b21;border:1px solid var(--line);
+border-radius:10px;padding:10px 12px}
+button{cursor:pointer}
+button.primary{background:var(--blue);border:0;font-weight:600}
+button.link{background:none;border:0;padding:4px 6px;color:var(--soft);text-decoration:underline}
+#banner{margin:14px 0;padding:18px 16px;border-radius:14px;font-weight:700;font-size:22px;text-align:center}
+#banner small{display:block;font-weight:400;font-size:15px;margin-top:4px;opacity:.95}
+.safe{background:#123524;border:1px solid #1f6b43}.danger{background:#41171b;border:1px solid #8a2c33}
+.pause{background:#2a2630;border:1px solid #4a4252}
+.flash{animation:flash .6s 4}@keyframes flash{50%{filter:brightness(1.8)}}
+.bar{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:12px}
+.bar label{color:var(--soft);font-size:14px}
+.notice{padding:10px 12px;border-radius:10px;background:#2b2412;border:1px solid #6b5614;margin:10px 0}
+.notice.bad{background:#2d1417;border-color:#7d2a31}
+#grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:12px;margin:14px 0}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;display:grid;gap:6px}
+.card.queue{border-color:#8a6a00}.card.me{outline:2px solid #2d4f95}
+.name{font-weight:700;font-size:18px;overflow-wrap:anywhere}
+.chip{display:inline-block;padding:2px 10px;border-radius:99px;font-size:14px;font-weight:600;width:max-content}
+.k-queue{background:#3a2d00;color:var(--amber)}.k-match{background:#2c2147;color:var(--violet)}
+.k-lobby{background:#12301f;color:var(--green)}.k-unknown,.k-wait{background:#262126;color:var(--grey)}
+.sub{color:var(--soft);font-size:14px;min-height:1.3em}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.row button{padding:5px 10px;font-size:13px}
+form.add{display:flex;gap:8px;flex-wrap:wrap}form.add input{flex:1 1 180px}
+details{margin:12px 0;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:10px 14px}
+summary{cursor:pointer;color:var(--soft)}textarea{width:100%;min-height:90px;margin:8px 0;font:13px monospace;
+background:#1f1b21;color:inherit;border:1px solid var(--line);border-radius:10px;padding:8px}
+.msg{min-height:1.3em;color:var(--soft);font-size:14px}
+footer{color:var(--soft);font-size:13px;margin:18px 0}
+</style>
+</head>
+<body>
+<main>
+<header><h1>Queue Watcher</h1>
+<div class="row"><span class="msg" id="stamp"></span><a href="/logout">Log out</a></div></header>
+
+<div id="banner" class="pause" role="status" aria-live="polite">Loading...</div>
+<div id="notices"></div>
+
+<div class="bar">
+  <label>Alerts when someone queues:
+    <select id="mode">
+      <option value="auto">Only while I am queuing</option>
+      <option value="always">Always</option>
+      <option value="off">Off</option>
+    </select></label>
+  <button id="sound" class="primary">Enable sound &amp; notifications</button>
+  <label><input type="checkbox" id="wake"> Keep screen on</label>
+</div>
+
+<div id="grid"></div>
+
+<form class="add" id="addform">
+  <input id="player" placeholder="Ubisoft username or profile ID" required autocomplete="off">
+  <input id="dname" placeholder="Display name (optional)" autocomplete="off" maxlength="40">
+  <button class="primary">Add player</button>
+</form>
+<div class="msg" id="addmsg"></div>
+
+<details id="tk"><summary>Ubisoft ticket (paste a fresh one here)</summary>
+  <p class="sub" id="tkinfo"></p>
+  <textarea id="ticket" placeholder="Ubi_v1 t=..." spellcheck="false" autocomplete="off"></textarea>
+  <button id="tksave" class="primary">Save ticket</button> <span class="msg" id="tkmsg"></span>
+</details>
+
+<footer>This page only asks Ubisoft for updates while it is open. Keep this tab open (and the screen
+on, on a phone) to get alerts: browsers slow down or pause hidden tabs, and phones may pause them
+completely. &ldquo;Offline / unknown&rdquo; does not always mean offline: privacy settings can hide status.
+This uses an unofficial route and may stop working.</footer>
+</main>
+
+<script>
+const CSRF = "{{ csrf }}";
+const $ = id => document.getElementById(id);
+let data = null, alerted = new Set(), audioCtx = null, wakeLock = null, firstLoad = true;
+
+function store(k, v){ try{ if(v===undefined) return localStorage.getItem(k); localStorage.setItem(k,v);}catch(e){return null;} }
+$("mode").value = store("mode") || "auto";
+$("mode").onchange = () => { store("mode", $("mode").value); alerted = new Set(); };
+
+async function api(path, body){
+  const opt = body === undefined ? {} : {method:"POST", headers:{"Content-Type":"application/json","X-CSRF":CSRF}, body:JSON.stringify(body)};
+  const r = await fetch(path, opt);
+  if (r.status === 401) { location.href = "/login"; return {}; }
+  let j = {}; try { j = await r.json(); } catch(e) {}
+  if (!r.ok) throw new Error(j.error || ("Error " + r.status));
+  return j;
+}
+
+function fmt(s){
+  if (s < 60) return s + "s";
+  if (s < 3600) return Math.floor(s/60) + "m";
+  return Math.floor(s/3600) + "h " + Math.floor((s%3600)/60) + "m";
+}
+function esc(t){ const d = document.createElement("div"); d.textContent = t; return d.innerHTML; }
+
+function beep(){
+  if (!audioCtx) return;
+  const t0 = audioCtx.currentTime;
+  [0, .28, .56].forEach((d, i) => {
+    const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+    o.type = "square"; o.frequency.value = i === 2 ? 880 : 660;
+    g.gain.setValueAtTime(.0001, t0+d); g.gain.exponentialRampToValueAtTime(.25, t0+d+.02);
+    g.gain.exponentialRampToValueAtTime(.0001, t0+d+.22);
+    o.connect(g); g.connect(audioCtx.destination); o.start(t0+d); o.stop(t0+d+.25);
+  });
+}
+$("sound").onclick = async () => {
+  try { audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)(); await audioCtx.resume(); beep(); } catch(e){}
+  try { if ("Notification" in window && Notification.permission === "default") await Notification.requestPermission(); } catch(e){}
+  $("sound").textContent = "Sound on (tap to test)";
+};
+$("wake").onchange = async () => {
+  try {
+    if ($("wake").checked && navigator.wakeLock) wakeLock = await navigator.wakeLock.request("screen");
+    else if (wakeLock) { await wakeLock.release(); wakeLock = null; }
+  } catch(e){ $("wake").checked = false; }
+};
+
+function alertNow(names){
+  const text = "Queuing: " + names.join(", ");
+  beep();
+  const b = $("banner"); b.classList.remove("flash"); void b.offsetWidth; b.classList.add("flash");
+  try { if ("Notification" in window && Notification.permission === "granted")
+        new Notification("NOT SAFE TO QUEUE", {body: text, tag: "queue"}); } catch(e){}
+  if (navigator.vibrate) navigator.vibrate([200,100,200]);
+}
+
+function render(d){
+  data = d;
+  const b = $("banner"); const q = d.queuing;
+  if (!d.has_ticket) { b.className = "pause"; b.innerHTML = "No ticket yet<small>Paste a ticket below to start.</small>"; }
+  else if (d.problem) { b.className = "pause"; b.innerHTML = "Paused<small>" + esc(d.problem) + "</small>"; }
+  else if (!d.players.length) { b.className = "pause"; b.innerHTML = "Nobody tracked yet<small>Add a player below.</small>"; }
+  else if (q.length) { b.className = "danger"; b.innerHTML = "&#128308; NOT SAFE TO QUEUE<small>Queuing: " + esc(q.join(", ")) + "</small>"; }
+  else if (d.age === null) { b.className = "pause"; b.innerHTML = "Checking...<small>Waiting for the first answer from Ubisoft.</small>"; }
+  else { b.className = "safe"; b.innerHTML = "&#128994; SAFE TO QUEUE<small>Nobody else is queuing.</small>"; }
+  document.title = (q.length ? "\u{1F534} " : "") + "Queue Watcher";
+
+  let n = "";
+  if (d.problem) n += '<div class="notice bad">' + esc(d.problem) + '</div>';
+  else if (d.paused > 0) n += '<div class="notice">Ubisoft is busy; checking again in ' + d.paused + 's.</div>';
+  else if (d.age !== null && d.age > 60) n += '<div class="notice">The last answer from Ubisoft was ' + fmt(d.age) + ' ago.</div>';
+  if (d.has_ticket && !d.auto_renew && d.ticket_minutes >= 150)
+    n += '<div class="notice">This ticket is ' + d.ticket_minutes + ' minutes old and may run out soon (they last about 3 hours). Paste a fresh one.</div>';
+  $("notices").innerHTML = n;
+  $("tkinfo").textContent = d.has_ticket
+    ? "Ticket age: " + d.ticket_minutes + " min. " + (d.auto_renew ? "It renews itself (untested)." : "Tickets last about 3 hours.")
+    : "No ticket saved.";
+
+  $("grid").innerHTML = d.players.map(p =>
+    '<div class="card ' + p.kind + (p.me ? " me" : "") + '">' +
+    '<div class="name">' + esc(p.name) + (p.me ? ' <span class="sub">(you)</span>' : '') + '</div>' +
+    '<span class="chip k-' + p.kind + '">' + esc(p.label) + '</span>' +
+    '<div class="sub">' + esc(p.text) + (p.for ? ((p.text ? " \u00B7 " : "") + fmt(p.for)) : "") + '</div>' +
+    '<div class="row"><button data-me="' + (p.me ? "" : p.pid) + '">' + (p.me ? "Not me" : "This is me") + '</button>' +
+    '<button data-rm="' + p.pid + '">Remove</button></div></div>').join("");
+
+  const mode = $("mode").value;
+  const active = mode === "always" || (mode === "auto" && d.me_queuing);
+  if (!active) { alerted = new Set(); }
+  else {
+    const fresh = q.filter(x => !alerted.has(x));
+    q.forEach(x => alerted.add(x));
+    [...alerted].forEach(x => { if (!q.includes(x)) alerted.delete(x); });
+    if (fresh.length) alertNow(q);
+  }
+  firstLoad = false;
+}
+
+$("grid").onclick = async e => {
+  const t = e.target;
+  try {
+    if (t.dataset.rm && confirm("Remove this player?")) { await api("/api/remove", {pid: t.dataset.rm}); }
+    else if (t.dataset.me !== undefined) { await api("/api/me", {pid: t.dataset.me}); }
+    else return;
+    await tick();
+  } catch(err){ alert(err.message); }
+};
+$("addform").onsubmit = async e => {
+  e.preventDefault(); $("addmsg").textContent = "Adding...";
+  try { await api("/api/add", {player: $("player").value, name: $("dname").value});
+        $("player").value = ""; $("dname").value = ""; $("addmsg").textContent = "Added."; await tick(); }
+  catch(err){ $("addmsg").textContent = err.message; }
+};
+$("tksave").onclick = async () => {
+  $("tkmsg").textContent = "Saving...";
+  try { await api("/api/ticket", {ticket: $("ticket").value}); $("ticket").value = ""; $("tkmsg").textContent = "Saved."; await tick(); }
+  catch(err){ $("tkmsg").textContent = err.message; }
+};
+
+async function tick(){
+  try { render(await api("/api/status")); $("stamp").textContent = new Date().toLocaleTimeString(); }
+  catch(err){ $("stamp").textContent = "Connection problem: " + err.message; }
+}
+tick(); setInterval(tick, 3000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) tick(); });
+</script>
+</body>
+</html>

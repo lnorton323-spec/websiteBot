@@ -1,0 +1,6 @@
+.env
+ticket.txt
+remember.txt
+players.json
+__pycache__/
+*.pyc
