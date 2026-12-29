@@ -1,2 +1,4 @@
 discord.py>=2.3,<3
 requests>=2.31,<3
+Pillow>=10.1
+tzdata>=2024.1
