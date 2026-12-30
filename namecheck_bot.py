@@ -2541,6 +2541,11 @@ class SiegeBot(discord.Client):
                 problem = e
                 auth = session_id = None
                 print(sp.stamp() + "  Remember-me renewal failed: " + e.message)
+                if e.refused:
+                    # Ubisoft says this remember-me ticket (or its format) is no good: stop trying it,
+                    # so the message that reaches you is about the REAL problem.
+                    self.remember = ""
+                    save_remember("")
         if auth is None and self.has_credentials():
             try:
                 auth, session_id, rm = await asyncio.to_thread(
@@ -2560,9 +2565,12 @@ class SiegeBot(discord.Client):
         if auth is None:
             e = problem or LoginProblem("No login method available.")
             print(sp.stamp() + "  Automatic login failed: " + e.message)
-            self.login_error = e.message
+            full = e.message
+            if ext_problem is not None:
+                full = "Extending the ticket failed: " + ext_problem.message + " | " + e.message
+            self.login_error = full
             if e.refused:
-                self.register_login_failure(e.message)
+                self.register_login_failure(full)
             else:
                 # Only a network/Ubisoft-busy problem: try again sooner, and do not count it.
                 self.last_login = time.time() - RELOGIN_GAP + NETWORK_RETRY_GAP
@@ -2799,7 +2807,7 @@ class SiegeBot(discord.Client):
 
             problem = sp.graphql_error(payload)
             if problem:
-                print(sp.stamp() + "  Ubisoft rejected the query (" + problem[:100]
+                print(sp.stamp() + "  Ubisoft rejected the query (" + problem[:400]
                       + "). Will try again next round.")
                 continue
 
