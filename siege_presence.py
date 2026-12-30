@@ -21,6 +21,11 @@ Settings come from environment variables set in run.bat:
     UBI_APP_ID, UBI_QUERY_HASH, SIEGE_SPACE_ID
     UBI_PLATFORM_APP_ID is optional (sent as the x-platform-appid header if set)
     POLL_SECONDS is optional (default 60, never lower than 30)
+    DISCORD_WEBHOOK_URL is optional: posts a message to a Discord channel when the state changes
+    FRIEND_NAME is optional: the name shown in those Discord messages
+    DISCORD_BOT_TOKEN + DISCORD_CHANNEL_ID are optional: a Discord bot keeps ONE message in that
+        channel and edits it when the state changes (the message ID is remembered in
+        discord_message_id.txt next to this script, so a restart edits the same message)
 
 The script never prints the password, ticket or session values.
 """
@@ -103,6 +108,109 @@ def clean(headers):
 
 def stamp():
     return datetime.now().strftime("%H:%M:%S")
+
+
+def format_duration(seconds):
+    """Seconds -> plain wording like '45s', '12m 05s' or '1h 03m'."""
+    seconds = int(max(0, seconds))
+    hours, rest = divmod(seconds, 3600)
+    minutes, secs = divmod(rest, 60)
+    if hours:
+        return "%dh %02dm" % (hours, minutes)
+    if minutes:
+        return "%dm %02ds" % (minutes, secs)
+    return "%ds" % secs
+
+
+DISCORD_PREFIXES = ("https://discord.com/api/webhooks/", "https://discordapp.com/api/webhooks/")
+
+
+def send_discord(webhook, text):
+    """Posts one message to a Discord webhook. Returns (outcome, wait seconds).
+
+    outcome is 'ok', 'stop' (Discord refused the webhook, so turn Discord off)
+    or 'later' (skip this message; wait seconds is Discord's Retry-After if it gave one).
+    The webhook address is never printed.
+    """
+    body = {"content": text[:1900], "allowed_mentions": {"parse": []}}  # no @everyone pings
+    try:
+        r = requests.post(webhook, json=body, timeout=15)
+    except requests.RequestException:
+        return "later", 0
+    if r.status_code in (200, 204):
+        return "ok", 0
+    if r.status_code in (401, 403, 404):
+        return "stop", 0
+    if r.status_code == 429:
+        try:
+            wait = int(float(r.headers.get("Retry-After", "")))
+        except ValueError:
+            wait = 60
+        return "later", max(wait, 1)
+    return "later", 0
+
+
+DISCORD_API = "https://discord.com/api/v10"
+DEFAULT_CHANNEL_ID = "1567364791750627498"  # used when DISCORD_CHANNEL_ID is not set in run_query.bat
+MESSAGE_ID_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "discord_message_id.txt")
+
+
+def read_message_id():
+    try:
+        with open(MESSAGE_ID_FILE, "r", encoding="utf-8") as f:
+            value = f.read().strip()
+        return value if value.isdigit() else ""
+    except OSError:
+        return ""
+
+
+def write_message_id(message_id):
+    try:
+        with open(MESSAGE_ID_FILE, "w", encoding="utf-8") as f:
+            f.write(message_id)
+    except OSError:
+        pass  # not fatal: the next run will just post a new message
+
+
+def update_live_message(token, channel_id, text, message_id):
+    """Edits the bot's one message, or posts it if there is none yet.
+
+    Returns (outcome, wait seconds, message id). outcome is 'ok', 'stop' (Discord refused the
+    bot token, channel or permissions, so turn the bot off) or 'later' (skip this update).
+    The token is never printed.
+    """
+    headers = {
+        "Authorization": "Bot " + token,
+        "User-Agent": "DiscordBot (siege-presence-personal, 1.0)",
+        "Content-Type": "application/json",
+    }
+    body = {"content": text[:1900], "allowed_mentions": {"parse": []}}
+    base = DISCORD_API + "/channels/" + channel_id + "/messages"
+    try:
+        r = None
+        if message_id:
+            r = requests.patch(base + "/" + message_id, json=body, headers=headers, timeout=15)
+            if r.status_code == 404:
+                message_id = ""  # the message was deleted, so post a fresh one
+        if not message_id:
+            r = requests.post(base, json=body, headers=headers, timeout=15)
+    except requests.RequestException:
+        return "later", 0, message_id
+    if r.status_code == 200:
+        try:
+            message_id = str(r.json().get("id") or message_id)
+        except ValueError:
+            pass
+        return "ok", 0, message_id
+    if r.status_code in (401, 403, 404):
+        return "stop", 0, message_id
+    if r.status_code == 429:
+        try:
+            wait = int(float(r.headers.get("Retry-After", "")))
+        except ValueError:
+            wait = 60
+        return "later", max(wait, 1), message_id
+    return "later", 0, message_id
 
 
 def need(name):
@@ -233,6 +341,54 @@ def fetch(profile_id, auth, session_id, app_id, query_hash):
         raise RetryLater()
 
 
+PROFILES_URL = "https://public-ubiservices.ubi.com/v2/profiles"
+
+
+def fetch_profile_name(profile_id, auth, session_id, app_id):
+    """Looks up a player's display name from their profile ID.
+
+    UNTESTED: the field names here are from reading other people's client code, not from a real
+    reply. Returns the name, or None if the route fails, is refused, or the shape is unexpected
+    (never raises for a bad/unexpected reply -- only for AuthError/RetryLater, same as the other
+    fetch_* functions, so callers can fall back to asking for a name instead).
+    """
+    headers = {
+        "Authorization": auth,
+        "Ubi-SessionId": session_id,
+        "Ubi-AppId": app_id,
+        "Ubi-RequestedPlatformType": "uplay",
+        "Ubi-LocaleCode": "en-US",
+        "User-Agent": "Mozilla/5.0",
+        "Content-Type": "application/json",
+    }
+    try:
+        r = requests.get(PROFILES_URL, params={"userId": profile_id, "platformType": "uplay"},
+                         headers=clean(headers), timeout=20)
+    except requests.RequestException:
+        raise RetryLater()
+    if r.status_code in (401, 403):
+        raise AuthError()
+    if r.status_code == 429:
+        try:
+            wait = int(r.headers.get("Retry-After", ""))
+        except ValueError:
+            wait = None
+        raise RetryLater(wait)
+    if r.status_code >= 500:
+        raise RetryLater()
+    if r.status_code != 200:
+        return None
+    try:
+        data = r.json()
+    except ValueError:
+        return None
+    profiles = data.get("profiles") if isinstance(data, dict) else None
+    if not profiles or not isinstance(profiles, list):
+        return None
+    name = profiles[0].get("nameOnPlatform") if isinstance(profiles[0], dict) else None
+    return str(name).strip() or None if name else None
+
+
 def fetch_online(profile_id, auth, session_id, app_id):
     """Simple online-status route: online flag plus which game the player is in."""
     headers = {
@@ -277,7 +433,8 @@ def fetch_query(profile_id, auth, session_id, app_id, query_text, introspect=Fal
     body = {"query": query_text}
     if not introspect:
         body["operationName"] = "GetUserProfilesWithOnlyCurrentGames"
-        body["variables"] = {"userIds": [profile_id]}
+        ids = list(profile_id) if isinstance(profile_id, (list, tuple)) else [profile_id]
+        body["variables"] = {"userIds": ids}
     headers = {
         "Authorization": auth,
         "Ubi-SessionId": session_id,
@@ -393,24 +550,11 @@ def pick_status(payload, profile_id, space_id):
 
 
 def describe_state(text):
-    """Turns Ubisoft's activity text into plain wording. Unfamiliar text is shown as-is."""
+    """Tidies up Ubisoft's activity text (title case) instead of translating it."""
     raw = str(text or "").strip()
     if not raw or raw == "unknown":
         return "Unknown (no active Siege activity found)"
-    upper = raw.upper()
-    if upper.startswith("LOOKING FOR"):
-        mode = raw[len("LOOKING FOR"):].strip().lower() or "a match"
-        return "Queuing: " + mode + "   [" + raw + "]"
-    if upper == "IN MENU":
-        return "In lobby (menu)   [" + raw + "]"
-    if upper == "DEATHMATCH":
-        return "In deathmatch   [" + raw + "]"
-    if " - ROUND " in upper:
-        mode, _, rest = raw.partition(" - ")
-        mode_l = mode.strip().lower()
-        label = "ranked game" if mode_l == "ranked" else mode_l
-        return "In " + label + ", " + rest.strip().lower() + "   [" + raw + "]"
-    return "Other: " + raw
+    return raw.title()
 
 
 RANK_URL = "https://public-ubiservices.ubi.com/v2/spaces/{space}/title/r6s/skill/full_profiles"
@@ -525,6 +669,73 @@ def fetch_rank(profile_id, auth, session_id, app_id):
         return None
 
 
+MATCH_STATE_URL = "https://public-ubiservices.ubi.com/v1/profiles/{profile}/matches/precise/matchstate"
+
+
+def fetch_match_state(profile_id, auth, session_id, app_id, platform="PC"):
+    """EXPERIMENT: documented endpoint, but the reply's shape is NOT documented anywhere I could
+    find, so this only fetches it -- it does not try to make sense of the reply. Same error
+    handling as the other fetch_* functions: raises AuthError on 401/403, RetryLater on
+    429/5xx/network trouble, RuntimeError on any other non-200."""
+    headers = {
+        "Authorization": auth,
+        "Ubi-SessionId": session_id,
+        "Ubi-AppId": app_id,
+        "Ubi-RequestedPlatformType": "uplay",
+        "Ubi-LocaleCode": "en-US",
+        "User-Agent": "Mozilla/5.0",
+        "Content-Type": "application/json",
+    }
+    own_profile = os.environ.get("UBI_OWN_PROFILE_ID", "").strip()
+    if own_profile:
+        headers["ubi-profileid"] = own_profile
+    url = MATCH_STATE_URL.format(profile=profile_id)
+    try:
+        r = requests.get(url, params={"platform": platform}, headers=clean(headers), timeout=20)
+    except requests.RequestException:
+        raise RetryLater()
+    if r.status_code in (401, 403):
+        raise AuthError()
+    if r.status_code == 429:
+        try:
+            wait = int(r.headers.get("Retry-After", ""))
+        except ValueError:
+            wait = None
+        raise RetryLater(wait)
+    if r.status_code >= 500:
+        raise RetryLater()
+    if r.status_code != 200:
+        raise RuntimeError("Unexpected HTTP status " + str(r.status_code) + reply_hint(r))
+    try:
+        return r.json()
+    except ValueError:
+        raise RetryLater()
+
+
+ID_LIKE_KEYS = ("profileid", "playerid", "userid")
+NAME_LIKE_KEYS = ("nameonplatform", "username", "name", "displayname", "gamertag")
+
+
+def guess_match_players(node, found=None):
+    """GUESS ONLY: walks the reply looking for dicts that have both an id-like field and a
+    name-like field, and collects (name, id) pairs. The field names are guesses, since the
+    reply's shape is not documented. May find nothing, may find junk; always check raw_text too."""
+    if found is None:
+        found = []
+    if isinstance(node, dict):
+        lower = {str(k).lower(): v for k, v in node.items()}
+        id_val = next((lower[k] for k in ID_LIKE_KEYS if k in lower and isinstance(lower[k], str)), None)
+        name_val = next((lower[k] for k in NAME_LIKE_KEYS if k in lower and isinstance(lower[k], str)), None)
+        if id_val and name_val:
+            found.append((name_val, id_val))
+        for value in node.values():
+            guess_match_players(value, found)
+    elif isinstance(node, list):
+        for value in node:
+            guess_match_players(value, found)
+    return found
+
+
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     flags = [a for a in sys.argv[1:] if a.startswith("--")]
@@ -583,6 +794,26 @@ def main():
     last_login = time.time()
 
     last = None
+    last_change = time.time()
+    webhook = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
+    friend_name = os.environ.get("FRIEND_NAME", "").strip() or "Your friend"
+    if webhook and not webhook.startswith(DISCORD_PREFIXES):
+        print(stamp() + "  DISCORD_WEBHOOK_URL does not look like a Discord webhook address. "
+              "Discord updates are off for this run.")
+        webhook = ""
+    discord_pause_until = 0.0
+    if webhook:
+        print(stamp() + "  Discord updates are on.")
+    bot_token = os.environ.get("DISCORD_BOT_TOKEN", "").strip()
+    channel_id = os.environ.get("DISCORD_CHANNEL_ID", "").strip() or DEFAULT_CHANNEL_ID
+    if bot_token and not channel_id.isdigit():
+        print(stamp() + "  DISCORD_CHANNEL_ID must be a number (the channel's ID). "
+              "The Discord bot is off for this run.")
+        bot_token = ""
+    bot_message_id = read_message_id() if bot_token else ""
+    bot_pause_until = 0.0
+    if bot_token:
+        print(stamp() + "  Discord bot is on.")
     rank_on = query_mode and not introspect_mode and "--norank" not in flags
     last_rank_time = 0.0
     last_rank_text = None
@@ -628,8 +859,41 @@ def main():
             else:
                 status = describe_state(pick_status(payload, profile_id, space_id))
             if status != last:
+                now = time.time()
+                lasted = ""
+                if last is not None:
+                    lasted = format_duration(now - last_change)
+                    print(stamp() + "  (the previous state lasted " + lasted + ")")
                 print(stamp() + "  " + status)
+                if webhook and now >= discord_pause_until:
+                    text = "**" + friend_name + "**: " + status
+                    if lasted:
+                        text += "\n_Previous state lasted " + lasted + "._"
+                    outcome, pause = send_discord(webhook, text)
+                    if outcome == "stop":
+                        print(stamp() + "  Discord refused the webhook (wrong or deleted address?). "
+                              "Discord updates are off for this run.")
+                        webhook = ""
+                    elif outcome == "later":
+                        print(stamp() + "  Could not post to Discord this time; skipped that message.")
+                        discord_pause_until = now + pause
+                if bot_token and now >= bot_pause_until:
+                    live_text = ("**" + friend_name + "**\n" + status
+                                 + "\nLast change: <t:" + str(int(now)) + ":R>")
+                    outcome, pause, new_id = update_live_message(bot_token, channel_id,
+                                                                  live_text, bot_message_id)
+                    if new_id and new_id != bot_message_id:
+                        bot_message_id = new_id
+                        write_message_id(new_id)
+                    if outcome == "stop":
+                        print(stamp() + "  Discord refused the bot (wrong token, channel ID or "
+                              "missing permissions). The Discord bot is off for this run.")
+                        bot_token = ""
+                    elif outcome == "later":
+                        print(stamp() + "  Could not update the Discord message this time; skipped.")
+                        bot_pause_until = now + pause
                 last = status
+                last_change = now
 
             if rank_on and time.time() - last_rank_time >= RANK_REFRESH:
                 last_rank_time = time.time()
