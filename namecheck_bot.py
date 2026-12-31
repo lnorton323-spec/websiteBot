@@ -18,12 +18,14 @@ Commands (all owner only):
     /stop                  stop a running name check
     /ticket                paste a fresh Ubisoft ticket
     /slotrefresh, /slotrefreshall   redraw the boards
+    /statscc player        TEST: look one player up through the stats.cc API (needs STATSCC_API_KEY)
     /help
 
 Railway variables: DISCORD_BOT_TOKEN, OWNER_ID (your Discord user ID), DATA_DIR (volume path, e.g.
 /data), UBI_AUTHORIZATION / UBI_REMEMBER_TICKET / UBI_EMAIL / UBI_PASSWORD (any, for the ticket),
 POLL_SECONDS (default 5), RENDER_GAP (default 30), EDIT_TIMEOUT (default 6), BOARD_STYLE ("text" = no picture, plain text lines; default "picture"), QUEUE_MODES (default ranked flex; "all" for
-every mode), NAME_GAP_SECONDS (name check pause, default 3), UBI_PLATFORM_APP_ID (optional).
+every mode), NAME_GAP_SECONDS (name check pause, default 3), UBI_PLATFORM_APP_ID (optional),
+STATSCC_API_KEY (your stats.cc key, only for /statscc), STATSCC_DAILY_MAX (default 80).
 This file needs siege_presence.py next to it.
 """
 import asyncio
@@ -40,6 +42,7 @@ import sys
 import time
 import uuid
 from datetime import datetime
+from urllib.parse import quote
 from typing import Optional
 
 import discord
@@ -592,6 +595,112 @@ def parse_kd(payload, pids):
     except Exception:
         return {}
     return out
+
+
+# ---------- stats.cc API (TEST ONLY: not connected to the boards) ----------
+# The key is read from the STATSCC_API_KEY variable and is never printed, saved or sent anywhere
+# except to api.stats.cc in the x-api-key header. A sandbox key allows about 100 requests a day,
+# so the bot counts its own requests and stops at STATSCC_DAILY_MAX (default 80).
+STATSCC_BASE = "https://api.stats.cc/siege"
+STATSCC_USAGE_FILE = os.path.join(DATA_DIR, "statscc_usage.json")
+STATSCC_MIN_GAP = 1.5       # seconds between requests (the sandbox allows 1 per second)
+STATSCC_LAST = {"at": 0.0}
+
+
+def statscc_key():
+    return os.environ.get("STATSCC_API_KEY", "").strip()
+
+
+def statscc_daily_max():
+    try:
+        return max(1, int(os.environ.get("STATSCC_DAILY_MAX", "80")))
+    except ValueError:
+        return 80
+
+
+def statscc_count_today():
+    """How many stats.cc requests the bot has made today (UTC day). Returns (date text, count)."""
+    today = datetime.utcnow().strftime("%Y-%m-%d")
+    try:
+        with open(STATSCC_USAGE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if data.get("date") == today:
+            return today, int(data.get("count") or 0)
+    except (OSError, ValueError, TypeError):
+        pass
+    return today, 0
+
+
+def statscc_count_add():
+    today, count = statscc_count_today()
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        with open(STATSCC_USAGE_FILE, "w", encoding="utf-8") as f:
+            json.dump({"date": today, "count": count + 1}, f)
+    except OSError:
+        pass
+    return count + 1
+
+
+def statscc_hide(text, key):
+    """Removes the key from any text before it is shown or printed."""
+    text = str(text)
+    return text.replace(key, "[key hidden]") if key else text
+
+
+def statscc_lookup(username, platform, key):
+    """One stats.cc profile request (GET /v2/profiles/{platform}/{username}). Returns
+    (status code or 0, text lines to show). The key is never part of the lines. Runs in a worker
+    thread."""
+    url = STATSCC_BASE + "/v2/profiles/" + quote(platform, safe="") + "/" + quote(username, safe="")
+    headers = {"x-api-key": key, "Accept": "application/json", "User-Agent": "siege-personal-bot"}
+    try:
+        r = requests.get(url, headers=headers, timeout=15)
+    except requests.RequestException as e:
+        return 0, ["Could not reach stats.cc (" + type(e).__name__ + ")."]
+    lines = ["HTTP " + str(r.status_code)]
+    for name, value in r.headers.items():
+        low = name.lower()
+        if low.startswith(("x-ratelimit", "ratelimit", "x-quota", "retry-after", "x-request-id")):
+            lines.append(name + ": " + str(value)[:80])
+    if r.status_code == 401:
+        lines.append("stats.cc does not know this key (wrong, revoked or expired). Check STATSCC_API_KEY.")
+        return r.status_code, lines
+    if r.status_code == 403:
+        lines.append("The key is not allowed to read profiles (missing scope). In the stats.cc "
+                     "dashboard, give the application the 'profiles' scope.")
+    elif r.status_code == 404:
+        lines.append("stats.cc has no such player. On a sandbox key only test profiles may work.")
+    elif r.status_code == 429:
+        lines.append("Too many requests or the daily limit is used up. Wait and try later.")
+    elif r.status_code != 200:
+        lines.append("Unexpected answer: " + statscc_hide(r.text[:200], key))
+    if r.status_code != 200:
+        return r.status_code, lines
+    try:
+        data = r.json()
+    except ValueError:
+        lines.append("The reply was not JSON: " + statscc_hide(r.text[:200], key))
+        return r.status_code, lines
+    if not isinstance(data, dict):
+        lines.append("Unexpected reply shape: " + type(data).__name__)
+        return r.status_code, lines
+    for field in ("username", "id", "level"):
+        if field in data:
+            lines.append(field + ": " + str(data[field])[:60])
+    records = data.get("ranked_season_records")
+    if isinstance(records, dict) and records:
+        lines.append("ranked seasons: " + str(len(records)))
+        for slug in list(records)[-3:]:
+            rec = records[slug]
+            if isinstance(rec, dict):
+                bits = [k + "=" + str(v)[:20] for k, v in rec.items()
+                        if isinstance(v, (str, int, float, bool))][:8]
+                lines.append("  " + str(slug)[:30] + ": " + ", ".join(bits))
+            else:
+                lines.append("  " + str(slug)[:30] + ": " + str(rec)[:60])
+    lines.append("fields in the reply: " + ", ".join(list(data)[:30]))
+    return r.status_code, [statscc_hide(x, key) for x in lines]
 
 
 # ---------- the status picture ----------
@@ -4029,6 +4138,49 @@ async def stop_command(interaction: discord.Interaction):
         "message in a few seconds.", ephemeral=True)
 
 
+@client.tree.command(name="statscc",
+                     description="Owner only, TEST: look one player up through the stats.cc API")
+@app_commands.describe(player="Ubisoft username", platform="pc, psn or xbl (default pc)")
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def statscc_command(interaction: discord.Interaction, player: str, platform: str = "pc"):
+    if not client.is_owner(interaction.user.id):
+        await interaction.response.send_message("Only the bot owner can use this.", ephemeral=True)
+        return
+    key = statscc_key()
+    if not key:
+        await interaction.response.send_message(
+            "There is no STATSCC_API_KEY set. In Railway, open this bot's Variables, add "
+            "STATSCC_API_KEY with your key, and let it redeploy.", ephemeral=True)
+        return
+    platform = platform.strip().lower()
+    if platform not in ("pc", "psn", "xbl"):
+        await interaction.response.send_message("Platform must be pc, psn or xbl.", ephemeral=True)
+        return
+    name = player.strip()
+    if not name or len(name) > 40:
+        await interaction.response.send_message("Type a Ubisoft username.", ephemeral=True)
+        return
+    day, used = statscc_count_today()
+    if used >= statscc_daily_max():
+        await interaction.response.send_message(
+            "I already made " + str(used) + " stats.cc requests today (limit set to "
+            + str(statscc_daily_max()) + " to protect the free quota). Try again tomorrow, or raise "
+            "STATSCC_DAILY_MAX.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+    wait = STATSCC_MIN_GAP - (time.time() - STATSCC_LAST["at"])
+    if wait > 0:
+        await asyncio.sleep(wait)
+    STATSCC_LAST["at"] = time.time()
+    count = statscc_count_add()
+    status, lines = await asyncio.to_thread(statscc_lookup, name, platform, key)
+    print(sp.stamp() + "  stats.cc test lookup answered HTTP " + str(status) + ".")
+    lines.append("(request " + str(count) + " of " + str(statscc_daily_max()) + " allowed today)")
+    await interaction.followup.send("**stats.cc test for " + name + "**\n" + "\n".join(lines)[:1800],
+                                    ephemeral=True)
+
+
 @client.tree.command(name="help", description="List the commands")
 @app_commands.guild_only()
 async def help_command(interaction: discord.Interaction):
@@ -4043,6 +4195,7 @@ async def help_command(interaction: discord.Interaction):
         "**/checkname**: paste a list of usernames to check. **/stop** ends a running check.",
         "**/ticket**: paste a fresh Ubisoft ticket.",
         "**/slotrefresh**, **/slotrefreshall**: redraw the boards.",
+        "**/statscc** `player`: test the stats.cc API key (needs STATSCC_API_KEY).",
     ]
     await interaction.response.send_message("\n".join(lines)[:1900], ephemeral=True)
 
