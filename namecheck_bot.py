@@ -22,7 +22,7 @@ Commands (all owner only):
 
 Railway variables: DISCORD_BOT_TOKEN, OWNER_ID (your Discord user ID), DATA_DIR (volume path, e.g.
 /data), UBI_AUTHORIZATION / UBI_REMEMBER_TICKET / UBI_EMAIL / UBI_PASSWORD (any, for the ticket),
-POLL_SECONDS (default 5), RENDER_GAP (default 15), QUEUE_MODES (default ranked flex; "all" for
+POLL_SECONDS (default 5), RENDER_GAP (default 30), EDIT_TIMEOUT (default 6), QUEUE_MODES (default ranked flex; "all" for
 every mode), NAME_GAP_SECONDS (name check pause, default 3), UBI_PLATFORM_APP_ID (optional).
 This file needs siege_presence.py next to it.
 """
@@ -85,11 +85,17 @@ EARLY_REFUSAL = 300       # a ticket from a login that is refused within this ma
 RENEW_EVERY = 3000        # seconds; renew the ticket proactively (every 50 minutes)
 NAME_CHECK_GAP = 30       # seconds between name checks (one player per check, rotating)
 try:
-    RENDER_GAP = max(5, int(os.environ.get("RENDER_GAP", "15")))
+    RENDER_GAP = max(5, int(os.environ.get("RENDER_GAP", "30")))
 except ValueError:
-    RENDER_GAP = 15
+    RENDER_GAP = 30
 _OLD_RENDER_GAP = 60      # seconds: a board gets normal redraws at most this often (Discord rate limits).
                           # A queue change (someone starts or stops queuing) ignores this and redraws at once.
+try:
+    EDIT_TIMEOUT = max(3, int(os.environ.get("EDIT_TIMEOUT", "6")))
+except ValueError:
+    EDIT_TIMEOUT = 6
+REPOST_GAP = 45           # seconds: a board held back by Discord is re-posted at most this often...
+URGENT_REPOST_GAP = 10    # ...or this often when the board is waiting to show a queue change
 SAFETY_REPOST_GAP = 15    # seconds; the safe/not safe message moves back to the bottom at most this often
 
 # ---------- slot limits ----------
@@ -996,6 +1002,7 @@ class Board:
         self.safety_message_id = None   # the green / red 'safe to queue' message
         self.safety_sig = None
         self.safety_posted = 0.0
+        self.last_repost = 0.0          # when a held-back board was last deleted and posted again
         self.last_edit = 0.0            # when this board was last edited
         self.last_queue = frozenset()   # who was queuing the last time this board was drawn
         self.guild_id = None            # the server this channel is in
@@ -1223,6 +1230,7 @@ class SiegeBot(discord.Client):
         self.debug_last = {}       # profile id -> last raw presence text logged (DEBUG_PLAYER)
         self.name_cursor = 0       # which player gets the next name check
         self.last_name_check = 0.0
+        self.render_task_urgent = False   # the running redraw was started for a queue change
         self.render_task = None    # background board redraw, so Discord rate limits never stall polling
         self.queue_watches = {}    # (channel id, user id) -> {"seen": ...} for /queue
         self.my_player = self.load_my_player()   # {"pid", "channel_id"} or None (see /myplayer)
@@ -2181,10 +2189,13 @@ class SiegeBot(discord.Client):
             if sig == board.safety_sig:
                 return
             try:
-                await channel.get_partial_message(mid).edit(
-                    embed=embed, allowed_mentions=discord.AllowedMentions.none())
+                await asyncio.wait_for(
+                    channel.get_partial_message(mid).edit(
+                        embed=embed, allowed_mentions=discord.AllowedMentions.none()), EDIT_TIMEOUT)
                 board.safety_sig = sig
                 return
+            except asyncio.TimeoutError:
+                print(sp.stamp() + "  Discord held back the safe / not safe edit, so it is posted again.")
             except discord.NotFound:
                 board.safety_message_id = None
                 mid = None
@@ -2299,6 +2310,9 @@ class SiegeBot(discord.Client):
         urgent = queue_now != board.last_queue      # somebody started or stopped queuing
         gap_ok = force or urgent or time.time() - board.last_edit >= RENDER_GAP
         edited = False
+        if urgent:
+            # The red / green message is what matters most, so it goes first.
+            await self.update_safety(board, channel)
         for index, page in enumerate(pages):
             sig = (stopped, len(pages), board.limit if locked else None, tuple(THEME["accent"]),
                    tuple((pid, self.shown_name(pid, p), self.status_for(pid)["status"],
@@ -2322,9 +2336,23 @@ class SiegeBot(discord.Client):
             try:
                 if have:
                     try:
-                        await channel.get_partial_message(board.message_ids[index]).edit(
-                            content=text, attachments=files(), embeds=[], view=view,
-                            allowed_mentions=no_mentions)
+                        await asyncio.wait_for(
+                            channel.get_partial_message(board.message_ids[index]).edit(
+                                content=text, attachments=files(), embeds=[], view=view,
+                                allowed_mentions=no_mentions), EDIT_TIMEOUT)
+                    except asyncio.TimeoutError:
+                        # Discord is holding this edit back (rate limit). Waiting would keep a
+                        # queue change off the board, so give up and post a fresh board instead
+                        # (posting is not held back).
+                        gap = URGENT_REPOST_GAP if urgent else REPOST_GAP
+                        if time.time() - board.last_repost >= gap:
+                            board.last_repost = time.time()
+                            print(sp.stamp() + "  Discord held back an edit, so the board is re-posted.")
+                            await self.delete_board_messages(channel, board)
+                            await self._render_board(board, stopped=stopped, force=True)
+                        else:
+                            print(sp.stamp() + "  Discord is still holding back edits. Trying again next round.")
+                        return
                     except discord.NotFound:
                         # Somebody deleted a status message: re-post the whole board in order.
                         await self.delete_board_messages(channel, board)
@@ -2858,20 +2886,30 @@ class SiegeBot(discord.Client):
                 st["round"] = (found_round.group(1) + "/" + found_round.group(2)
                                if found_round else None)
                 st["checked"] = now
-            # Pick up name changes: one player is rechecked every NAME_CHECK_GAP seconds.
-            if time.time() - self.last_name_check >= NAME_CHECK_GAP:
-                self.last_name_check = time.time()
-                await self.refresh_one_name()
-                self.last_request = time.time()
             # Redraw the boards in the background so Discord rate limits cannot stall polling.
-            if not self.render_task or self.render_task.done():
+            # If somebody just started or stopped queuing, a slow normal redraw that is still
+            # running is cancelled so it can never hold that change back.
+            urgent = any(self.queue_set(b) != b.last_queue for b in self.boards.values())
+            running = self.render_task is not None and not self.render_task.done()
+            if running and urgent and not self.render_task_urgent:
+                self.render_task.cancel()
+                running = False
+            if not running:
+                self.render_task_urgent = urgent
                 self.render_task = asyncio.create_task(self.render_and_matches())
+            # Alerts first: they are new messages (never held back like edits).
             for pid, kind in pings:
                 for board in list(self.boards.values()):
                     entry = board.players.get(pid)
                     if entry and pid not in board.locked_pids() and self.board_allowed(board):
                         await self.notify_ping(board, entry, kind)
             await self.check_queue_watches()
+            # Name changes last (it is an extra Ubisoft request): one player is rechecked every
+            # NAME_CHECK_GAP seconds.
+            if time.time() - self.last_name_check >= NAME_CHECK_GAP:
+                self.last_name_check = time.time()
+                await self.refresh_one_name()
+                self.last_request = time.time()
 
 
 def fetch_batched(ids, auth, session_id, app_id, query_text):
@@ -3051,13 +3089,13 @@ async def track(interaction: discord.Interaction, player: str, name: Optional[st
 
     board.players[pid] = entry
     client.save()
-    await client.render_board(board)
     client.wake.set()
     if owner_override:
         await announce_owner_added(interaction.channel, board, [display])
         await interaction.followup.send(
             "Owner has added " + display + " for <@" + str(board.owner_id) + ">. It does not use "
             "up one of their slots.", ephemeral=True)
+        await client.render_board(board)      # after the answer: a slow Discord must not hold it up
         return
     note = ""
     if board.limit is not None:
@@ -3065,6 +3103,7 @@ async def track(interaction: discord.Interaction, player: str, name: Optional[st
     await interaction.followup.send(
         "Added " + display + " to the status message in <#" + str(channel_id) + ">." + note,
         ephemeral=True)
+    await client.render_board(board)          # after the answer: a slow Discord must not hold it up
 
 
 async def announce_owner_added(channel, board, names):
@@ -3241,6 +3280,7 @@ async def trackall(interaction: discord.Interaction, players: str):
                                 "by_owner": owner_override}
         added.append(display)
 
+    redraw = None
     if added:
         if board is None:
             # First players in this channel: post this channel's own status message.
@@ -3261,7 +3301,7 @@ async def trackall(interaction: discord.Interaction, players: str):
             client.save()
         else:
             client.save()
-            await client.render_board(working)
+            redraw = working
         client.wake.set()
 
     lines = []
@@ -3289,6 +3329,8 @@ async def trackall(interaction: discord.Interaction, players: str):
     if not lines:
         lines.append("Nothing was added.")
     await interaction.followup.send("\n".join(lines)[:1900], ephemeral=True)
+    if redraw is not None:
+        await client.render_board(redraw)     # after the answer: a slow Discord must not hold it up
 
 
 @client.tree.command(name="untrack", description="Stop tracking a player in this channel")
