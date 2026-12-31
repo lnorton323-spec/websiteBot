@@ -1912,16 +1912,21 @@ class SiegeBot(discord.Client):
         if kind == "locked":
             return icon + " " + name + " \u00B7 locked"
         if kind in ("unknown", "wait"):
-            return icon + " " + name + " \u00B7 Offline" + ((" \u00B7 " + row["seen"]) if row.get("seen") else "")
+            if row.get("seen_ts") and row.get("seen_kind") in LAST_SEEN_LABEL:
+                seen = ("Last seen " + LAST_SEEN_LABEL[row["seen_kind"]]
+                        + " <t:" + str(row["seen_ts"]) + ":R>")
+            else:
+                seen = "Not seen yet"
+            return icon + " " + name + " \u00B7 Offline \u00B7 " + seen
         detail = row["big"].title()
         if row.get("round"):
             detail += " \u00B7 round " + row["round"]
         elif row.get("small"):
             detail += " (" + row["small"].title() + ")"
-        if row.get("age"):
-            detail += " \u00B7 " + row["age"]
         if kind == "queue":
             detail = "**" + detail + "**"      # queuing stands out
+        if row.get("since_ts") and row.get("exact", True):
+            detail += " \u00B7 since <t:" + str(row["since_ts"]) + ":R>"      # live: "since 3 minutes ago"
         return icon + " " + name + " \u00B7 " + detail
 
     async def message_parts(self, board, page=0, stopped="", pages=None):
@@ -1940,6 +1945,9 @@ class SiegeBot(discord.Client):
             rows.append({"pid": pid, "name": self.shown_name(pid, p), "kind": kind, "big": big, "small": small,
                          "seen": last_seen_text(st) if kind in ("unknown", "wait") else "",
                          "age": kind_age(st),
+                         "since_ts": int(st.get("kind_since", st["since"])),
+                         "exact": st.get("age_exact", True),
+                         "seen_ts": int(st.get("seen_at") or 0), "seen_kind": st.get("seen_kind"),
                          "kd": self.stats.get(pid, {}).get("kd", ""),
                          "round": st.get("round") if kind == "match" else ""})
         lines = []
@@ -1952,8 +1960,6 @@ class SiegeBot(discord.Client):
                          "capped to " + str(board.limit) + " slots. Please " + upgrade_text())
         png = None
         if rows and BOARD_STYLE == "text":
-            if page == 0:
-                lines.append("_Updated " + local_time_text(time.time()) + "_")
             lines.extend(self.text_board_line(r) for r in rows)
         elif rows:
             header = None
@@ -2347,7 +2353,8 @@ class SiegeBot(discord.Client):
             sig = (stopped, len(pages), board.limit if locked else None, tuple(THEME["accent"]),
                    tuple((pid, self.shown_name(pid, p), self.status_for(pid)["status"],
                           int(self.status_for(pid)["since"]), len(p["notify"]), pid in locked,
-                          self.seen_sig(pid), kind_age(self.status_for(pid)),
+                          ("" if BOARD_STYLE == "text" else self.seen_sig(pid)),
+                          ("" if BOARD_STYLE == "text" else kind_age(self.status_for(pid))),
                           self.status_for(pid).get("round"),
                           self.stats.get(pid, {}).get("kd", ""))
                          for pid, p in page),
