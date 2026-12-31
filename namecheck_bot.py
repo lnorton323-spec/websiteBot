@@ -22,7 +22,7 @@ Commands (all owner only):
 
 Railway variables: DISCORD_BOT_TOKEN, OWNER_ID (your Discord user ID), DATA_DIR (volume path, e.g.
 /data), UBI_AUTHORIZATION / UBI_REMEMBER_TICKET / UBI_EMAIL / UBI_PASSWORD (any, for the ticket),
-POLL_SECONDS (default 5), RENDER_GAP (default 30), EDIT_TIMEOUT (default 6), QUEUE_MODES (default ranked flex; "all" for
+POLL_SECONDS (default 5), RENDER_GAP (default 30), EDIT_TIMEOUT (default 6), BOARD_STYLE ("text" = no picture, plain text lines; default "picture"), QUEUE_MODES (default ranked flex; "all" for
 every mode), NAME_GAP_SECONDS (name check pause, default 3), UBI_PLATFORM_APP_ID (optional).
 This file needs siege_presence.py next to it.
 """
@@ -94,6 +94,7 @@ try:
     EDIT_TIMEOUT = max(3, int(os.environ.get("EDIT_TIMEOUT", "6")))
 except ValueError:
     EDIT_TIMEOUT = 6
+BOARD_STYLE = os.environ.get("BOARD_STYLE", "picture").strip().lower()   # "picture" or "text"
 REPOST_GAP = 45           # seconds: a board held back by Discord is re-posted at most this often...
 URGENT_REPOST_GAP = 10    # ...or this often when the board is waiting to show a queue change
 SAFETY_REPOST_GAP = 15    # seconds; the safe/not safe message moves back to the bottom at most this often
@@ -1898,6 +1899,31 @@ class SiegeBot(discord.Client):
         await self.sync_commands(guild)
 
     # ---------- the boards ----------
+    TEXT_ICON = {"queue": "\U0001F6A8", "lobby": "\U0001F6AA", "match": "\U0001F3AE",
+                 "unknown": "\u26AB", "wait": "\u26AB", "locked": "\U0001F512"}
+
+    @staticmethod
+    def text_board_line(row):
+        """One player as a plain text line (BOARD_STYLE=text), for example
+        '🚨 **ooz** · Queuing For Ranked Flex · <5m'."""
+        kind = row["kind"]
+        icon = SiegeBot.TEXT_ICON.get(kind, "\u26AB")
+        name = "**" + row["name"] + "**"
+        if kind == "locked":
+            return icon + " " + name + " \u00B7 locked"
+        if kind in ("unknown", "wait"):
+            return icon + " " + name + " \u00B7 Offline" + ((" \u00B7 " + row["seen"]) if row.get("seen") else "")
+        detail = row["big"].title()
+        if row.get("round"):
+            detail += " \u00B7 round " + row["round"]
+        elif row.get("small"):
+            detail += " (" + row["small"].title() + ")"
+        if row.get("age"):
+            detail += " \u00B7 " + row["age"]
+        if kind == "queue":
+            detail = "**" + detail + "**"      # queuing stands out
+        return icon + " " + name + " \u00B7 " + detail
+
     async def message_parts(self, board, page=0, stopped="", pages=None):
         """Returns (text, picture bytes or None) for one page (one message) of a board."""
         pages = pages or board.pages()
@@ -1925,7 +1951,11 @@ class SiegeBot(discord.Client):
             lines.append("\U0001F512 " + str(len(locked)) + " player(s) locked: this channel is "
                          "capped to " + str(board.limit) + " slots. Please " + upgrade_text())
         png = None
-        if rows:
+        if rows and BOARD_STYLE == "text":
+            if page == 0:
+                lines.append("_Updated " + local_time_text(time.time()) + "_")
+            lines.extend(self.text_board_line(r) for r in rows)
+        elif rows:
             header = None
             if page == 0:
                 header = ("", "", "Updated " + local_time_text(time.time()))
