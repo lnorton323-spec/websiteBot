@@ -1925,7 +1925,11 @@ class SiegeBot(discord.Client):
             detail += " (" + row["small"].title() + ")"
         if kind == "queue":
             detail = "**" + detail + "**"      # queuing stands out
-        if row.get("since_ts") and row.get("exact", True):
+        if kind == "match" and row.get("since_ts"):
+            # the exact clock time they got into the match (shown in each viewer's own time zone)
+            detail += (" \u00B7 in match since " + ("" if row.get("exact", True) else "at least ")
+                       + "<t:" + str(row["since_ts"]) + ":t>")
+        elif row.get("since_ts") and row.get("exact", True):
             detail += " \u00B7 since <t:" + str(row["since_ts"]) + ":R>"      # live: "since 3 minutes ago"
         return icon + " " + name + " \u00B7 " + detail
 
@@ -1960,6 +1964,8 @@ class SiegeBot(discord.Client):
                          "capped to " + str(board.limit) + " slots. Please " + upgrade_text())
         png = None
         if rows and BOARD_STYLE == "text":
+            if page == 0:
+                lines.append("Last updated <t:" + str(int(time.time())) + ":T>")
             lines.extend(self.text_board_line(r) for r in rows)
         elif rows:
             header = None
