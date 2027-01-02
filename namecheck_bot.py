@@ -23,7 +23,7 @@ Commands (all owner only):
 
 Railway variables: DISCORD_BOT_TOKEN, OWNER_ID (your Discord user ID), DATA_DIR (volume path, e.g.
 /data), UBI_AUTHORIZATION / UBI_REMEMBER_TICKET / UBI_EMAIL / UBI_PASSWORD (any, for the ticket),
-POLL_SECONDS (default 5), RENDER_GAP (default 30), EDIT_TIMEOUT (default 6), BOARD_STYLE ("text" = no picture, plain text lines; default "picture"), QUEUE_MODES (default ranked flex; "all" for
+POLL_SECONDS (default 5), MAX_PAGES (messages per channel, default 20 = 100 players), RENDER_GAP (default 30), EDIT_TIMEOUT (default 6), BOARD_STYLE ("text" = no picture, plain text lines; default "picture"), QUEUE_MODES (default ranked flex; "all" for
 every mode), NAME_GAP_SECONDS (name check pause, default 3), UBI_PLATFORM_APP_ID (optional),
 STATSCC_API_KEY (your stats.cc key, only for /statscc), STATSCC_DAILY_MAX (default 80).
 This file needs siege_presence.py next to it.
@@ -55,8 +55,11 @@ import siege_presence as sp
 
 VERSION = "personal-v1"
 PAGE_SIZE = 5     # players per picture / message (more players go onto a second message)
-MAX_PAGES = 5     # messages per channel
-MAX_PLAYERS = PAGE_SIZE * MAX_PAGES   # 25 per channel (Discord allows 25 buttons per message)
+try:
+    MAX_PAGES = max(1, int(os.environ.get("MAX_PAGES", "20")))   # messages per channel (20 x 5 = 100 players)
+except ValueError:
+    MAX_PAGES = 20
+MAX_PLAYERS = PAGE_SIZE * MAX_PAGES   # players per channel (each message holds 5, Discord allows 25 buttons)
 # UNTESTED guess: Ubisoft's public profile picture address. If it is wrong, Discord simply shows no picture.
 AVATAR_URL = "https://ubisoft-avatars.akamaized.net/{pid}/default_146_146.png"
 NOTIFY_DELETE_AFTER = 30   # seconds before a queue ping deletes itself
@@ -124,8 +127,8 @@ def slot_role_map():
 
 
 def limits_enabled():
-    """Slot limits are only enforced when at least one SLOT_ROLE_* setting is filled in."""
-    return bool(slot_role_map())
+    """This is a personal bot: there are NO slot limits, whatever settings or saved data exist."""
+    return False
 
 
 def default_slots():
@@ -1433,8 +1436,8 @@ class SiegeBot(discord.Client):
         return True if gid is None else self.guild_approved(gid)
 
     def server_cap(self, guild_id):
-        """The most players a whole server may track, or None for no cap."""
-        return self.server_caps.get(guild_id)
+        """Personal bot: a server never has a tracking cap (old saved caps are ignored)."""
+        return None
 
     def guild_player_count(self, guild_id):
         return sum(len(b.players) for b in self.boards.values()
@@ -4252,7 +4255,8 @@ def main():
     if limits_enabled():
         print(sp.stamp() + "  Slot limits are ON (default " + str(default_slots()) + " slots).")
     else:
-        print(sp.stamp() + "  Slot limits are OFF (no SLOT_ROLE_* settings found).")
+        print(sp.stamp() + "  Slot limits are OFF (this personal bot has none). Up to "
+              + str(MAX_PLAYERS) + " players per channel.")
 
     try:
         client.run(token)
